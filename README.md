@@ -1,0 +1,106 @@
+# feature-lakehouse
+
+A **local-first Medallion Lakehouse, Point-in-Time Feature Store, and Drift-Driven ML Platform** modeled around **B2B Engineering SaaS Product Telemetry & Churn Prevention**.
+
+Built to demonstrate enterprise lakehouse & ML-platform engineering—**Delta Lake, DuckDB, Polars, Prefect, Pandera, LightGBM, MLflow, and FastAPI**—with **\$0 cloud cost**, zero JVM setup, and 100% reproducibility in CI.
+
+---
+
+## Why This Project Exists
+
+Most data engineering portfolios stop at loading a static CSV into a database, and most data science notebooks assume clean, leakage-free data magically exists. In real B2B SaaS engineering organizations, the hardest problems sit right at the boundary between the two:
+
+1. **Multi-source telemetry is messy:** Product usage events, subscription plan changes, support tickets, and billing invoices arrive with duplicates, late records, schema drift, and corrupt payloads.
+2. **Feature leakage silently ruins models:** Joining current subscription tier or future support volume onto historical snapshots leaks target information unless you enforce **SCD Type 2 history** and **point-in-time (`ASOF`) joins**.
+3. **Models decay quietly in production:** Without automated statistical drift monitoring (PSI / KS-tests) wired into orchestration, model quality degrades long before anyone notices.
+
+`feature-lakehouse` solves these end-to-end in a single reproducible Python codebase.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    SIM["Deterministic Telemetry & Chaos/Drift Simulator"] --> LAND["Partitioned Landing Zone (Parquet)"]
+    LAND --> BRZ["Bronze Layer (Delta Lake Append-Only)"]
+    BRZ --> VAL{"Pandera Data Contracts"}
+    VAL -->|Valid| SLV["Silver Layer (Delta Lake + SCD Type 2)"]
+    VAL -->|Invalid| QRT["Quarantine Table (Structured Error Taxonomy)"]
+    SLV --> GLD["Gold & Point-in-Time Feature Store (DuckDB + Polars)"]
+    GLD -->|"ASOF Join + Delta Version Pin"| TRN["ML Training (LightGBM + SHAP + MLflow)"]
+    GLD -->|"Latest Tenant Sync"| ONL["Online Feature Store (SQLite)"]
+    SLV --> DRF["Drift Engine (PSI / KS / Volume Anomalies)"]
+    DRF -->|"Drift > Threshold"| ORCH["Prefect Self-Healing & Retraining Flow"]
+    ORCH --> TRN
+    TRN -->|"Champion / Challenger Gate"| API["FastAPI Risk-Enrichment API & Dashboard"]
+    ONL --> API
+    API -->|"Shadow Predictions Feedback"| BRZ
+```
+
+---
+
+## Domain: B2B Engineering SaaS Telemetry
+
+The simulator models an enterprise cloud engineering platform used by energy, power-grid, renewables, industrial, and infrastructure firms across **5 interconnected raw feeds**:
+
+| Feed | Grain | Real-World DE / DS Purpose |
+| :--- | :--- | :--- |
+| `tenants` | 1 row / organization | Firmographics (`industry_segment`, `region`, `employee_band`, `account_executive_id`) |
+| `subscription_events` | Lifecycle event | Plan upgrades, downgrades, renewals, and churn — drives **SCD Type 2** ARR/plan history |
+| `telemetry_events` | Product usage event | High-volume usage across modules (`grid_sim`, `load_forecast`, `cad_sync`, `api_export`, `report_builder`), weekday seasonality, latency, compute units, and **pre-churn behavioral decay** |
+| `support_tickets` | Support case | Severity (`P1`–`P4`), resolution latency, escalations, and CSAT drops correlated with churn risk |
+| `invoices` | Monthly/annual invoice | Billing history (`paid`, `past_due`, `failed`, `void`) providing financial stress signals |
+
+### Simulation Profiles
+- `baseline`: Clean-ish steady-state SaaS telemetry (~1% organic imperfections for realistic downstream handling).
+- `chaos`: Injects exact, audited counts of **duplicate IDs, null keys, negative durations, orphan foreign keys, corrupt timestamps, and late-arriving events** into `manifest.json` so Silver quality gates can be verified against ground truth.
+- `drift`: Introduces realistic **covariate & concept drift** after a configurable cutoff day (latency degradation, API export drop-off, P1 ticket surge, and shifted churn mechanics).
+- `schema_evolution`: Adds new telemetry columns (`edge_pop`, `gpu_accelerated`) in later batches to validate Delta schema evolution vs. strict contract checks.
+
+---
+
+## Quickstart
+
+### Prerequisites
+- Python 3.11+
+- [`uv`](https://docs.astral.sh/uv/)
+
+### Install & Run
+
+```bash
+# Install dependencies (including dev tools)
+uv sync --extra dev
+
+# Inspect project configuration & milestone readiness
+uv run lakehouse info
+
+# Generate 60 days of deterministic B2B telemetry across 150 tenants
+uv run lakehouse simulate --days 60 --tenants 150 --profile baseline --seed 42
+
+# Inspect generated landing partitions with DuckDB
+uv run lakehouse inspect
+
+# Run lint, strict mypy, and pytest suite
+make check
+```
+
+---
+
+## Project Roadmap
+
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **M1** | Foundation, `uv` packaging, CI, ADR-001, deterministic multi-entity telemetry + chaos/drift simulator, DuckDB CLI inspector | **Done** |
+| **M2** | Bronze/Silver Delta Lake Medallion layer, Pandera contracts, Quarantine dead-letter routing, SCD Type 2 subscription history | Planned |
+| **M3** | Gold marts & leakage-free Point-in-Time (`ASOF`) Feature Store with Delta version pinning + anti-leakage tests | Planned |
+| **M4** | Online feature materialization & automated offline/online feature parity test suite (`< 1e-9`) | Planned |
+| **M5** | Temporal-split LightGBM churn model, SHAP explainability, ARR-at-risk evaluation, MLflow champion/challenger registry | Planned |
+| **M6** | Statistical Drift Engine (PSI / KS / volume anomalies) + Prefect self-healing & conditional retraining flows | Planned |
+| **M7** | FastAPI CRM/CSM risk-enrichment API, shadow scoring loop, interactive `/dashboard` UI, Docker packaging | Planned |
+
+---
+
+## Architecture Decision Records
+
+See [`docs/adr/`](./docs/adr/README.md) for documented design decisions and trade-offs.

@@ -1,0 +1,101 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "feature-lakehouse"
+version = "0.1.0"
+description = "Local-first Medallion Lakehouse, Point-in-Time Feature Store, and Drift-Driven ML Platform for B2B Engineering SaaS Telemetry"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT" }
+authors = [
+    { name = "James Sopkin" }
+]
+keywords = [
+    "data-engineering",
+    "lakehouse",
+    "delta-lake",
+    "duckdb",
+    "polars",
+    "feature-store",
+    "mlops",
+    "telemetry",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Database",
+]
+dependencies = [
+    "duckdb>=1.1.0",
+    "numpy>=1.26.0,<3.0.0",
+    "polars>=1.12.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "polars[rtcompat]>=1.12.0; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "rich>=13.9.0",
+    "typer>=0.12.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13.0",
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+lakehouse = "feature_lakehouse.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/feature_lakehouse"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+]
+ignore = [
+    "B008", # allow Typer Option/Argument calls in function defaults
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["feature_lakehouse"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["duckdb.*", "polars.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q --strict-markers"
+markers = [
+    "integration: end-to-end tests involving disk IO and DuckDB scans",
+]
+
+[tool.coverage.run]
+source = ["feature_lakehouse"]
+branch = true

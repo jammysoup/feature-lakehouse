@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality:
+    name: Lint, Typecheck & Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra dev --python ${{ matrix.python-version }}
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+
+      - name: Check formatting (ruff)
+        run: uv run ruff format --check src tests
+
+      - name: Typecheck (mypy)
+        run: uv run mypy src tests
+
+      - name: Run test suite (pytest)
+        run: uv run pytest --cov=feature_lakehouse --cov-report=term-missing
+
+      - name: End-to-end CLI smoke test
+        run: |
+          uv run lakehouse info
+          uv run lakehouse simulate --days 14 --tenants 30 --profile chaos --seed 7 --output-dir /tmp/ci-lakehouse
+          uv run lakehouse inspect --data-dir /tmp/ci-lakehouse
