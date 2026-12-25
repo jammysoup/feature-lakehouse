@@ -5,3 +5,4 @@ This directory captures key architectural trade-offs and design decisions for `f
 | ADR | Title | Status |
 | :--- | :--- | :--- |
 | [ADR-0001](./0001-lightweight-lakehouse-stack.md) | Local-First Lakehouse Compute & Storage Stack | Accepted |
+| [ADR-0002](./0002-medallion-contracts-and-drift-guard.md) | Medallion Contracts, Quarantine Routing, SCD Type 2 & SQL View Drift Guard | Accepted |

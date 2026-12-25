@@ -24,7 +24,11 @@ class LakehouseSettings(BaseSettings):
 
     data_dir: Path = Field(
         default=Path("data"),
-        description="Root directory for landing, bronze, silver, gold, and online stores.",
+        description="Root directory for lakehouse layers, observability, and online stores.",
+    )
+    sql_views_dir: Path = Field(
+        default=Path("sql_views"),
+        description="Directory containing Git-versioned serving SQL view definitions.",
     )
     default_seed: int = Field(default=42, ge=0, description="Default RNG seed for determinism.")
     default_days: int = Field(default=60, ge=7, le=730, description="Default simulated days.")
@@ -47,8 +51,16 @@ class LakehouseSettings(BaseSettings):
         return self.data_dir / "gold"
 
     @property
+    def observability_dir(self) -> Path:
+        return self.data_dir / "observability"
+
+    @property
     def online_dir(self) -> Path:
         return self.data_dir / "online"
+
+    @property
+    def catalog_db_path(self) -> Path:
+        return self.data_dir / "catalog.duckdb"
 
     def ensure_landing_dir(self) -> Path:
         self.landing_dir.mkdir(parents=True, exist_ok=True)

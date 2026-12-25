@@ -31,13 +31,16 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
+    "deltalake>=0.22.0",
     "duckdb>=1.1.0",
     "numpy>=1.26.0,<3.0.0",
     "polars>=1.12.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "polars[rtcompat]>=1.12.0; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "pyarrow>=18.0.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
     "rich>=13.9.0",
+    "sqlglot>=25.0.0",
     "typer>=0.12.5",
 ]
 
@@ -86,7 +89,7 @@ disallow_untyped_defs = true
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["duckdb.*", "polars.*"]
+module = ["deltalake.*", "duckdb.*", "polars.*", "pyarrow.*", "sqlglot.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
