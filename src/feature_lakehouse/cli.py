@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 from rich.console import Console
@@ -13,10 +13,17 @@ from rich.table import Table
 
 from feature_lakehouse import __version__
 from feature_lakehouse.config import LakehouseSettings
+from feature_lakehouse.drift.view_guard import ViewStatus, build_local_view_guard
 from feature_lakehouse.inspector import inspect_telemetry_health, load_manifest
 from feature_lakehouse.simulator.generator import TelemetrySimulator
 from feature_lakehouse.simulator.profiles import PROFILES
 from feature_lakehouse.simulator.schemas import SimulationConfig
+from feature_lakehouse.storage.contracts import DriftSeverity, SchemaDriftError, SchemaPolicy
+from feature_lakehouse.storage.medallion import (
+    BronzeIngestor,
+    SilverTransformer,
+    current_delta_versions,
+)
 
 app = typer.Typer(
     name="lakehouse",
@@ -24,13 +31,40 @@ app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
+views_app = typer.Typer(
+    name="views",
+    help="Audit and deploy Git-versioned serving SQL views with AST-normalized drift detection.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+app.add_typer(views_app, name="views")
 console = Console()
 
 
-@app.command()
-def info() -> None:
-    """Display active lakehouse configuration, profiles, and milestone readiness."""
+def _resolve_settings(
+    data_dir: Path | None = None,
+    views_dir: Path | None = None,
+) -> LakehouseSettings:
     settings = LakehouseSettings()
+    updates: dict[str, Path] = {}
+    if data_dir is not None:
+        updates["data_dir"] = data_dir
+    if views_dir is not None:
+        updates["sql_views_dir"] = views_dir
+    if updates:
+        return settings.model_copy(update=updates)
+    return settings
+
+
+@app.command()
+def info(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Override root data directory."),
+    ] = None,
+) -> None:
+    """Display active lakehouse configuration, Delta versions, and simulation profiles."""
+    settings = _resolve_settings(data_dir=data_dir)
     console.print(
         Panel.fit(
             f"[bold cyan]feature-lakehouse[/bold cyan] [dim]v{__version__}[/dim]\n"
@@ -39,20 +73,27 @@ def info() -> None:
         )
     )
 
+    versions = current_delta_versions(settings)
     paths_table = Table(title="Storage Layout", show_header=True, header_style="bold magenta")
     paths_table.add_column("Layer")
     paths_table.add_column("Path")
     paths_table.add_column("Status")
 
-    layers = [
-        ("Landing (Parquet)", settings.landing_dir),
-        ("Bronze (Delta)", settings.bronze_dir),
-        ("Silver (Delta + SCD2)", settings.silver_dir),
-        ("Gold / Feature Store", settings.gold_dir),
-        ("Online Store", settings.online_dir),
+    layers: list[tuple[str, Path, dict[str, int] | None]] = [
+        ("Landing (Parquet)", settings.landing_dir, None),
+        ("Bronze (Delta)", settings.bronze_dir, versions["bronze"]),
+        ("Silver (Delta + SCD2)", settings.silver_dir, versions["silver"]),
+        ("Observability (Delta)", settings.observability_dir, versions["observability"]),
+        ("Gold / Feature Store", settings.gold_dir, None),
+        ("Online Store", settings.online_dir, None),
     ]
-    for name, path in layers:
-        status = "[green]ready[/green]" if path.exists() else "[dim]empty[/dim]"
+    for name, path, layer_tables in layers:
+        if layer_tables:
+            status = f"[green]{len(layer_tables)} Delta tables[/green]"
+        elif path.exists():
+            status = "[green]ready[/green]"
+        else:
+            status = "[dim]empty[/dim]"
         paths_table.add_row(name, str(path), status)
     console.print(paths_table)
 
@@ -101,8 +142,7 @@ def simulate(
         console.print(f"[bold red]Invalid profile '{profile}'.[/bold red] Choose from: {valid}")
         raise typer.Exit(code=2)
 
-    settings = LakehouseSettings()
-    target_landing = (output_dir / "landing") if output_dir is not None else settings.landing_dir
+    settings = _resolve_settings(data_dir=output_dir)
     parsed_start = date.fromisoformat(start_date)
 
     sim_config = SimulationConfig(
@@ -111,7 +151,7 @@ def simulate(
         start_date=parsed_start,
         seed=seed,
         profile=profile,
-        output_dir=target_landing,
+        output_dir=settings.landing_dir,
         scale_events=scale_events,
     )
 
@@ -121,7 +161,7 @@ def simulate(
         manifest = TelemetrySimulator(sim_config).run()
 
     console.print(
-        f"[bold green]Simulation complete[/bold green] -> [cyan]{target_landing}[/cyan] "
+        f"[bold green]Simulation complete[/bold green] -> [cyan]{settings.landing_dir}[/cyan] "
         f"({manifest.start_date} to {manifest.end_date}, "
         f"churn={manifest.churned_tenants}/{manifest.num_tenants} [{manifest.churn_rate:.1%}])"
     )
@@ -161,16 +201,15 @@ def inspect(
     ] = None,
 ) -> None:
     """Query landed Parquet partitions with DuckDB and report data quality health."""
-    settings = LakehouseSettings()
-    landing_dir = (data_dir / "landing") if data_dir is not None else settings.landing_dir
+    settings = _resolve_settings(data_dir=data_dir)
 
     try:
-        manifest = load_manifest(landing_dir)
+        manifest = load_manifest(settings.landing_dir)
     except FileNotFoundError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         raise typer.Exit(code=1) from exc
 
-    health = inspect_telemetry_health(landing_dir)
+    health = inspect_telemetry_health(settings.landing_dir)
 
     console.print(
         Panel.fit(
@@ -198,6 +237,203 @@ def inspect(
     )
     audit.add_row("HTTP 4xx/5xx error rate", f"{health.error_rate_pct:.2f}%")
     console.print(audit)
+
+
+@app.command()
+def ingest(
+    schema_policy: Annotated[
+        str,
+        typer.Option(
+            "--schema-policy",
+            help="Schema drift enforcement policy: allow_additive | strict.",
+        ),
+    ] = "allow_additive",
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Ingest even if this landing batch fingerprint was seen."),
+    ] = False,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing landing/."),
+    ] = None,
+) -> None:
+    """Ingest landed Parquet feeds into append-only Bronze Delta tables with drift checks."""
+    if schema_policy not in ("allow_additive", "strict"):
+        console.print(
+            f"[bold red]Invalid schema policy '{schema_policy}'.[/bold red] "
+            "Choose from: allow_additive, strict"
+        )
+        raise typer.Exit(code=2)
+
+    settings = _resolve_settings(data_dir=data_dir)
+    policy = cast(SchemaPolicy, schema_policy)
+
+    try:
+        report = BronzeIngestor(settings).run(schema_policy=policy, force=force)
+    except FileNotFoundError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    except SchemaDriftError as exc:
+        console.print(Panel.fit(f"[bold red]{exc}[/bold red]", title="Schema Drift Blocked"))
+        raise typer.Exit(code=3) from exc
+
+    if report.skipped:
+        console.print(
+            f"[yellow]Batch fingerprint {report.batch_fingerprint} already ingested "
+            "(idempotent skip). Pass --force to re-ingest.[/yellow]"
+        )
+        return
+
+    console.print(
+        f"[bold green]Bronze ingestion complete[/bold green] "
+        f"(batch={report.batch_id}, fingerprint={report.batch_fingerprint}, "
+        f"{report.duration_ms} ms)"
+    )
+
+    tbl = Table(title="Bronze Delta Tables", header_style="bold cyan")
+    tbl.add_column("Feed", style="bold")
+    tbl.add_column("Rows", justify="right")
+    tbl.add_column("Delta Version", justify="right")
+    tbl.add_column("Schema Drift")
+    for feed in report.feeds:
+        if feed.drift_severity == DriftSeverity.NONE:
+            drift_badge = "[green]none[/green]"
+        else:
+            cols = ", ".join(feed.added_columns)
+            drift_badge = f"[yellow]additive (+{cols})[/yellow]"
+        tbl.add_row(feed.feed, f"{feed.rows_ingested:,}", f"v{feed.delta_version}", drift_badge)
+    console.print(tbl)
+
+
+@app.command()
+def transform(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing bronze/."),
+    ] = None,
+) -> None:
+    """Build Silver Delta tables, lossless Quarantine table, and SCD Type 2 history."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        report = SilverTransformer(settings).run()
+    except Exception as exc:
+        console.print(f"[bold red]Silver transformation failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Silver transformation complete[/bold green] "
+        f"(run={report.run_id}, {report.duration_ms} ms)"
+    )
+
+    rec = Table(title="Lossless Telemetry Reconciliation", header_style="bold green")
+    rec.add_column("Metric")
+    rec.add_column("Count", justify="right")
+    rec.add_row("Bronze telemetry input", f"{report.bronze_telemetry_rows:,}")
+    rec.add_row("Silver clean valid rows", f"{report.silver_telemetry_rows:,}")
+    rec.add_row("Quarantined rows (dead-letter)", f"{report.quarantined_rows:,}")
+    rec.add_row(
+        "Reconciliation check (valid + quarantine)",
+        f"{report.silver_telemetry_rows + report.quarantined_rows:,}",
+    )
+    rec.add_row("Valid late arrivals preserved", f"{report.late_arrival_rows:,}")
+    rec.add_row(
+        "SCD Type 2 subscription rows (current)",
+        f"{report.scd2_rows:,} ({report.scd2_current_rows:,} current)",
+    )
+    console.print(rec)
+
+    q_tbl = Table(title="Quarantine Breakdown by Rule", header_style="bold yellow")
+    q_tbl.add_column("Failure Rule")
+    q_tbl.add_column("Rows Flagged", justify="right")
+    for rule, count in report.quarantine_by_reason.items():
+        q_tbl.add_row(rule, f"{count:,}")
+    console.print(q_tbl)
+
+
+@views_app.command("deploy")
+def views_deploy(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing silver/."),
+    ] = None,
+    views_dir: Annotated[
+        Path | None,
+        typer.Option("--views-dir", help="Directory containing Git-versioned .sql view files."),
+    ] = None,
+) -> None:
+    """Deploy Git-versioned SQL views in topological order into the local DuckDB catalog."""
+    settings = _resolve_settings(data_dir=data_dir, views_dir=views_dir)
+    try:
+        adapter, guard = build_local_view_guard(settings)
+        order = guard.deploy()
+    except Exception as exc:
+        console.print(f"[bold red]View deployment failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    tbl = Table(title="Deployed Serving SQL Views (Topological Order)", header_style="bold cyan")
+    tbl.add_column("#", justify="right")
+    tbl.add_column("View", style="bold")
+    tbl.add_column("Live Row Count", justify="right")
+    for idx, view_name in enumerate(order, start=1):
+        row_count = adapter.query_view_count(view_name)
+        tbl.add_row(str(idx), f"serving.{view_name}", f"{row_count:,}")
+    console.print(tbl)
+
+
+@views_app.command("audit")
+def views_audit(
+    fail_on_drift: Annotated[
+        bool,
+        typer.Option("--fail-on-drift", help="Exit with code 4 if any SQL view drift is detected."),
+    ] = False,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing catalog.duckdb."),
+    ] = None,
+    views_dir: Annotated[
+        Path | None,
+        typer.Option("--views-dir", help="Directory containing Git-versioned .sql view files."),
+    ] = None,
+) -> None:
+    """Audit live SQL catalog views against Git using sqlglot AST normalization."""
+    settings = _resolve_settings(data_dir=data_dir, views_dir=views_dir)
+    try:
+        _, guard = build_local_view_guard(settings)
+        report = guard.audit()
+    except Exception as exc:
+        console.print(f"[bold red]View audit failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    status_styles = {
+        ViewStatus.IN_SYNC: "[green]in_sync[/green]",
+        ViewStatus.MISSING: "[yellow]missing[/yellow]",
+        ViewStatus.DRIFTED: "[bold red]drifted[/bold red]",
+        ViewStatus.ORPHANED: "[magenta]orphaned[/magenta]",
+    }
+
+    tbl = Table(title="AST-Normalized SQL View Drift Audit", header_style="bold cyan")
+    tbl.add_column("View", style="bold")
+    tbl.add_column("Status")
+    tbl.add_column("Git AST Hash")
+    tbl.add_column("Live AST Hash")
+    for entry in report.entries:
+        tbl.add_row(
+            entry.view_name,
+            status_styles[entry.status],
+            entry.git_hash or "-",
+            entry.live_hash or "-",
+        )
+    console.print(tbl)
+
+    for entry in report.entries:
+        if entry.diff:
+            console.print(
+                Panel(entry.diff, title=f"AST Diff: {entry.view_name}", border_style="red")
+            )
+
+    if fail_on_drift and report.has_drift:
+        console.print("[bold red]SQL view drift detected (--fail-on-drift enabled).[/bold red]")
+        raise typer.Exit(code=4)
 
 
 if __name__ == "__main__":

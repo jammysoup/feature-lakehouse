@@ -47,3 +47,7 @@ jobs:
           uv run lakehouse info
           uv run lakehouse simulate --days 14 --tenants 30 --profile chaos --seed 7 --output-dir /tmp/ci-lakehouse
           uv run lakehouse inspect --data-dir /tmp/ci-lakehouse
+          uv run lakehouse ingest --data-dir /tmp/ci-lakehouse
+          uv run lakehouse transform --data-dir /tmp/ci-lakehouse
+          uv run lakehouse views deploy --data-dir /tmp/ci-lakehouse
+          uv run lakehouse views audit --data-dir /tmp/ci-lakehouse --fail-on-drift

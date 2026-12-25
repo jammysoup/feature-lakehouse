@@ -75,11 +75,21 @@ uv sync --extra dev
 # Inspect project configuration & milestone readiness
 uv run lakehouse info
 
-# Generate 60 days of deterministic B2B telemetry across 150 tenants
-uv run lakehouse simulate --days 60 --tenants 150 --profile baseline --seed 42
+# Generate 60 days of deterministic B2B telemetry with chaos fault injection
+uv run lakehouse simulate --days 60 --tenants 150 --profile chaos --seed 42
 
 # Inspect generated landing partitions with DuckDB
 uv run lakehouse inspect
+
+# Ingest into append-only Bronze Delta tables (with schema-drift classification)
+uv run lakehouse ingest --schema-policy allow_additive
+
+# Build clean Silver Delta tables, lossless Quarantine table, and SCD Type 2 history
+uv run lakehouse transform
+
+# Deploy Git-versioned SQL views in topological order & verify zero AST drift
+uv run lakehouse views deploy
+uv run lakehouse views audit --fail-on-drift
 
 # Run lint, strict mypy, and pytest suite
 make check
@@ -92,7 +102,7 @@ make check
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
 | **M1** | Foundation, `uv` packaging, CI, ADR-001, deterministic multi-entity telemetry + chaos/drift simulator, DuckDB CLI inspector | **Done** |
-| **M2** | Bronze/Silver Delta Lake Medallion layer, Pandera contracts, Quarantine dead-letter routing, SCD Type 2 subscription history | Planned |
+| **M2** | Bronze/Silver Delta Lake Medallion layer, declarative contracts & Schema Drift Classifier, lossless Quarantine routing, SCD Type 2 subscription history, `sqlglot` AST-normalized SQL View Drift Guard | **Done** |
 | **M3** | Gold marts & leakage-free Point-in-Time (`ASOF`) Feature Store with Delta version pinning + anti-leakage tests | Planned |
 | **M4** | Online feature materialization & automated offline/online feature parity test suite (`< 1e-9`) | Planned |
 | **M5** | Temporal-split LightGBM churn model, SHAP explainability, ARR-at-risk evaluation, MLflow champion/challenger registry | Planned |

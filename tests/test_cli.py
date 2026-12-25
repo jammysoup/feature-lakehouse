@@ -60,3 +60,105 @@ def test_cli_inspect_missing_manifest(tmp_path: Path) -> None:
     res = runner.invoke(app, ["inspect", "--data-dir", str(tmp_path)])
     assert res.exit_code == 1
     assert "manifest.json" in res.stdout
+
+
+def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
+    repo_views = Path(__file__).resolve().parent.parent / "sql_views"
+
+    sim = runner.invoke(
+        app,
+        [
+            "simulate",
+            "--days",
+            "12",
+            "--tenants",
+            "20",
+            "--profile",
+            "chaos",
+            "--seed",
+            "17",
+            "--scale-events",
+            "0.3",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    assert sim.exit_code == 0, sim.stdout
+
+    ing = runner.invoke(app, ["ingest", "--data-dir", str(tmp_path)])
+    assert ing.exit_code == 0, ing.stdout
+    assert "Bronze ingestion complete" in ing.stdout
+
+    # Idempotent re-run
+    ing2 = runner.invoke(app, ["ingest", "--data-dir", str(tmp_path)])
+    assert ing2.exit_code == 0, ing2.stdout
+    assert "idempotent skip" in ing2.stdout
+
+    trn = runner.invoke(app, ["transform", "--data-dir", str(tmp_path)])
+    assert trn.exit_code == 0, trn.stdout
+    assert "Silver transformation complete" in trn.stdout
+
+    # Before view deploy, --fail-on-drift must exit 4
+    pre_audit = runner.invoke(
+        app,
+        [
+            "views",
+            "audit",
+            "--fail-on-drift",
+            "--data-dir",
+            str(tmp_path),
+            "--views-dir",
+            str(repo_views),
+        ],
+    )
+    assert pre_audit.exit_code == 4
+
+    dep = runner.invoke(
+        app,
+        ["views", "deploy", "--data-dir", str(tmp_path), "--views-dir", str(repo_views)],
+    )
+    assert dep.exit_code == 0, dep.stdout
+    assert "vw_tenant_health_overview" in dep.stdout
+
+    post_audit = runner.invoke(
+        app,
+        [
+            "views",
+            "audit",
+            "--fail-on-drift",
+            "--data-dir",
+            str(tmp_path),
+            "--views-dir",
+            str(repo_views),
+        ],
+    )
+    assert post_audit.exit_code == 0, post_audit.stdout
+
+
+def test_cli_ingest_strict_blocks_schema_evolution(tmp_path: Path) -> None:
+    sim = runner.invoke(
+        app,
+        [
+            "simulate",
+            "--days",
+            "14",
+            "--tenants",
+            "20",
+            "--profile",
+            "schema_evolution",
+            "--seed",
+            "33",
+            "--scale-events",
+            "0.25",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    assert sim.exit_code == 0, sim.stdout
+
+    blocked = runner.invoke(
+        app,
+        ["ingest", "--schema-policy", "strict", "--data-dir", str(tmp_path)],
+    )
+    assert blocked.exit_code == 3
+    assert "Schema Drift Blocked" in blocked.stdout
