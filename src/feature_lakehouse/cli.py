@@ -14,6 +14,13 @@ from rich.table import Table
 from feature_lakehouse import __version__
 from feature_lakehouse.config import LakehouseSettings
 from feature_lakehouse.drift.view_guard import ViewStatus, build_local_view_guard
+from feature_lakehouse.features import (
+    FEATURE_DEFINITIONS,
+    FEATURE_SPEC_VERSION,
+    FeatureStoreBuilder,
+    feature_spec_hash,
+    gold_delta_versions,
+)
 from feature_lakehouse.inspector import inspect_telemetry_health, load_manifest
 from feature_lakehouse.simulator.generator import TelemetrySimulator
 from feature_lakehouse.simulator.profiles import PROFILES
@@ -37,7 +44,14 @@ views_app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
+features_app = typer.Typer(
+    name="features",
+    help="Build leakage-free Point-in-Time Gold features and inspect the Feature Registry.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
 app.add_typer(views_app, name="views")
+app.add_typer(features_app, name="features")
 console = Console()
 
 
@@ -74,6 +88,7 @@ def info(
     )
 
     versions = current_delta_versions(settings)
+    gold_vers = gold_delta_versions(settings.gold_dir)
     paths_table = Table(title="Storage Layout", show_header=True, header_style="bold magenta")
     paths_table.add_column("Layer")
     paths_table.add_column("Path")
@@ -84,7 +99,7 @@ def info(
         ("Bronze (Delta)", settings.bronze_dir, versions["bronze"]),
         ("Silver (Delta + SCD2)", settings.silver_dir, versions["silver"]),
         ("Observability (Delta)", settings.observability_dir, versions["observability"]),
-        ("Gold / Feature Store", settings.gold_dir, None),
+        ("Gold / Feature Store", settings.gold_dir, gold_vers),
         ("Online Store", settings.online_dir, None),
     ]
     for name, path, layer_tables in layers:
@@ -434,6 +449,92 @@ def views_audit(
     if fail_on_drift and report.has_drift:
         console.print("[bold red]SQL view drift detected (--fail-on-drift enabled).[/bold red]")
         raise typer.Exit(code=4)
+
+
+@features_app.command("catalog")
+def features_catalog() -> None:
+    """Display the declarative Feature Registry and canonical spec hash."""
+    spec_hash = feature_spec_hash()
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Feature Registry[/bold cyan]  |  "
+            f"version=[bold]{FEATURE_SPEC_VERSION}[/bold]  |  "
+            f"spec_hash=[bold]{spec_hash}[/bold]  |  "
+            f"features=[bold]{len(FEATURE_DEFINITIONS)}[/bold]",
+            border_style="cyan",
+        )
+    )
+
+    tbl = Table(title="Registered Point-in-Time Features", header_style="bold cyan")
+    tbl.add_column("Feature", style="bold", no_wrap=True)
+    tbl.add_column("Group")
+    tbl.add_column("Window")
+    tbl.add_column("Dtype")
+    tbl.add_column("Description")
+    for feat in FEATURE_DEFINITIONS:
+        tbl.add_row(feat.name, feat.group.value, feat.window, feat.dtype, feat.description)
+    console.print(tbl)
+
+
+@features_app.command("build")
+def features_build(
+    warmup_days: Annotated[
+        int,
+        typer.Option("--warmup-days", min=1, max=60, help="Initial warm-up days before snapshots."),
+    ] = 7,
+    horizon_days: Annotated[
+        int,
+        typer.Option(
+            "--horizon-days",
+            min=3,
+            max=90,
+            help="Forward churn label horizon (right-censored cleanly at window edge).",
+        ),
+    ] = 14,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing silver/."),
+    ] = None,
+) -> None:
+    """Build Gold daily KPIs, Point-in-Time feature snapshots, and right-censored training set."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        report = FeatureStoreBuilder(settings).build(
+            warmup_days=warmup_days,
+            horizon_days=horizon_days,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Feature build failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Gold Feature Store build complete[/bold green] "
+        f"(snapshot={report.snapshot_id}, spec_hash={report.spec_hash}, {report.duration_ms} ms)"
+    )
+
+    tbl = Table(title="Point-in-Time Feature Store Summary", header_style="bold green")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    tbl.add_row("Snapshot dates", f"{report.snapshot_dates:,}")
+    tbl.add_row("Gold daily KPI rows", f"{report.daily_kpi_rows:,}")
+    tbl.add_row("Feature snapshot rows (all active)", f"{report.feature_snapshot_rows:,}")
+    tbl.add_row(
+        f"Training rows (horizon={report.horizon_days}d)",
+        f"{report.training_rows:,}",
+    )
+    tbl.add_row(
+        "Positive churn labels",
+        f"{report.positive_labels:,} ({report.positive_rate:.2%})",
+    )
+    tbl.add_row("Right-censored rows excluded", f"{report.censored_rows_excluded:,}")
+    console.print(tbl)
+
+    pin_tbl = Table(title="Pinned Silver Delta Source Versions", header_style="bold cyan")
+    pin_tbl.add_column("Silver Table", style="bold")
+    pin_tbl.add_column("Pinned Commit", justify="right")
+    for name, ver in sorted(report.silver_versions.items()):
+        pin_tbl.add_row(name, f"v{ver}")
+    console.print(pin_tbl)
 
 
 if __name__ == "__main__":

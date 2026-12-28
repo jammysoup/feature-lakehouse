@@ -134,6 +134,26 @@ def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
     )
     assert post_audit.exit_code == 0, post_audit.stdout
 
+    cat = runner.invoke(app, ["features", "catalog"])
+    assert cat.exit_code == 0, cat.stdout
+    assert "events_ratio_7d_vs_30d" in cat.stdout
+
+    feat = runner.invoke(
+        app,
+        [
+            "features",
+            "build",
+            "--warmup-days",
+            "4",
+            "--horizon-days",
+            "4",
+            "--data-dir",
+            str(tmp_path),
+        ],
+    )
+    assert feat.exit_code == 0, feat.stdout
+    assert "Gold Feature Store build complete" in feat.stdout
+
 
 def test_cli_ingest_strict_blocks_schema_evolution(tmp_path: Path) -> None:
     sim = runner.invoke(
