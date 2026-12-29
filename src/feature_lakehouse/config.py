@@ -59,6 +59,10 @@ class LakehouseSettings(BaseSettings):
         return self.data_dir / "online"
 
     @property
+    def online_db_path(self) -> Path:
+        return self.online_dir / "features.sqlite"
+
+    @property
     def catalog_db_path(self) -> Path:
         return self.data_dir / "catalog.duckdb"
 
