@@ -1,4 +1,4 @@
-.PHONY: install lint format typecheck test check simulate simulate-chaos simulate-drift inspect ingest transform views-deploy views-audit features-catalog features-build pipeline clean
+.PHONY: install lint format typecheck test check simulate simulate-chaos simulate-drift inspect ingest transform views-deploy views-audit features-catalog features-build online-sync online-parity pipeline clean
 
 PYTHON ?= /Library/Frameworks/Python.framework/Versions/3.11/bin/python3
 
@@ -49,7 +49,13 @@ features-catalog:
 features-build:
 	uv run lakehouse features build --warmup-days 7 --horizon-days 14
 
-pipeline: simulate-chaos ingest transform views-deploy views-audit features-build
+online-sync:
+	uv run lakehouse online sync
+
+online-parity:
+	uv run lakehouse online verify-parity --fail-on-mismatch
+
+pipeline: simulate-chaos ingest transform views-deploy views-audit features-build online-sync online-parity
 
 clean:
 	rm -rf data/ .pytest_cache/ .mypy_cache/ .ruff_cache/ .coverage htmlcov/

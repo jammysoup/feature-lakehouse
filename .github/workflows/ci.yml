@@ -53,3 +53,5 @@ jobs:
           uv run lakehouse views audit --data-dir /tmp/ci-lakehouse --fail-on-drift
           uv run lakehouse features catalog
           uv run lakehouse features build --warmup-days 5 --horizon-days 5 --data-dir /tmp/ci-lakehouse
+          uv run lakehouse online sync --data-dir /tmp/ci-lakehouse
+          uv run lakehouse online verify-parity --fail-on-mismatch --data-dir /tmp/ci-lakehouse

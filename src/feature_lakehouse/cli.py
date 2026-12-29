@@ -18,8 +18,10 @@ from feature_lakehouse.features import (
     FEATURE_DEFINITIONS,
     FEATURE_SPEC_VERSION,
     FeatureStoreBuilder,
+    OnlineFeatureStore,
     feature_spec_hash,
     gold_delta_versions,
+    verify_offline_online_parity,
 )
 from feature_lakehouse.inspector import inspect_telemetry_health, load_manifest
 from feature_lakehouse.simulator.generator import TelemetrySimulator
@@ -50,8 +52,15 @@ features_app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
+online_app = typer.Typer(
+    name="online",
+    help="Materialize low-latency online features and verify offline/online parity.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
 app.add_typer(views_app, name="views")
 app.add_typer(features_app, name="features")
+app.add_typer(online_app, name="online")
 console = Console()
 
 
@@ -535,6 +544,143 @@ def features_build(
     for name, ver in sorted(report.silver_versions.items()):
         pin_tbl.add_row(name, f"v{ver}")
     console.print(pin_tbl)
+
+
+@online_app.command("sync")
+def online_sync(
+    as_of_date: Annotated[
+        str | None,
+        typer.Option(
+            "--as-of-date", help="Specific Gold snapshot date (YYYY-MM-DD); defaults to latest."
+        ),
+    ] = None,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing gold/."),
+    ] = None,
+) -> None:
+    """Materialize the latest Gold Point-in-Time snapshot into SQLite WAL online storage."""
+    settings = _resolve_settings(data_dir=data_dir)
+    parsed_date = date.fromisoformat(as_of_date) if as_of_date is not None else None
+    try:
+        store = OnlineFeatureStore(settings.online_db_path)
+        report = store.materialize_from_gold(settings, as_of_date=parsed_date)
+    except Exception as exc:
+        console.print(f"[bold red]Online sync failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Online feature sync complete[/bold green] "
+        f"(sync={report.sync_id}, {report.duration_ms} ms)"
+    )
+
+    tbl = Table(title="Online Feature Store Materialization", header_style="bold cyan")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    tbl.add_row("Target SQLite DB", str(settings.online_db_path))
+    tbl.add_row("Materialized as_of_date", report.as_of_date.isoformat())
+    tbl.add_row("Active tenants synced", f"{report.tenants_synced:,}")
+    tbl.add_row("Features per tenant", str(report.feature_count))
+    tbl.add_row("Source Gold Delta version", f"v{report.source_gold_version}")
+    tbl.add_row("Feature spec hash", report.spec_hash)
+    console.print(tbl)
+
+
+@online_app.command("get")
+def online_get(
+    tenant_id: Annotated[str, typer.Argument(help="Tenant ID to fetch (e.g. ten_00001).")],
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing online/."),
+    ] = None,
+) -> None:
+    """Fetch a single tenant's materialized feature vector from the online store."""
+    settings = _resolve_settings(data_dir=data_dir)
+    if not settings.online_db_path.exists():
+        console.print(
+            "[bold red]Online store not initialized. Run `lakehouse online sync`.[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
+    record = OnlineFeatureStore(settings.online_db_path).get_features(tenant_id)
+    if record is None:
+        console.print(
+            f"[bold red]Tenant '{tenant_id}' not found in online feature store.[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]{record.tenant_id}[/bold cyan]  |  "
+            f"as_of=[bold]{record.as_of_date}[/bold]  |  "
+            f"gold=v{record.source_gold_version}  |  "
+            f"lookup=[bold green]{record.lookup_latency_ms:.3f} ms[/bold green]",
+            border_style="cyan",
+        )
+    )
+
+    tbl = Table(title="Online Feature Vector", header_style="bold green")
+    tbl.add_column("Feature", style="bold", no_wrap=True)
+    tbl.add_column("Value", justify="right")
+    for name, val in record.features.items():
+        tbl.add_row(name, str(val))
+    console.print(tbl)
+
+
+@online_app.command("verify-parity")
+def online_verify_parity(
+    tolerance: Annotated[
+        float,
+        typer.Option("--tolerance", min=0.0, help="Maximum allowed float absolute error."),
+    ] = 1e-9,
+    fail_on_mismatch: Annotated[
+        bool,
+        typer.Option("--fail-on-mismatch", help="Exit with code 5 if any parity skew is detected."),
+    ] = False,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing gold/ and online/."),
+    ] = None,
+) -> None:
+    """Verify zero training-serving skew between offline Gold Delta and online SQLite features."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        report = verify_offline_online_parity(settings, tolerance=tolerance)
+    except Exception as exc:
+        console.print(f"[bold red]Parity check failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    badge = "[bold green]PASSED[/bold green]" if report.passed else "[bold red]FAILED[/bold red]"
+    console.print(
+        Panel.fit(
+            f"Offline/Online Parity Gate: {badge}  |  "
+            f"as_of=[bold]{report.as_of_date}[/bold]  |  "
+            f"tolerance={report.tolerance:.1e}",
+            border_style="green" if report.passed else "red",
+        )
+    )
+
+    tbl = Table(title="Parity Verification Scorecard", header_style="bold cyan")
+    tbl.add_column("Metric")
+    tbl.add_column("Result", justify="right")
+    tbl.add_row("Tenants checked", f"{report.tenants_checked:,}")
+    tbl.add_row("Total feature comparisons", f"{report.total_comparisons:,}")
+    tbl.add_row("Spec hash matches registry", "yes" if report.spec_hash_match else "NO")
+    tbl.add_row("Missing online tenants", str(len(report.missing_online_tenants)))
+    tbl.add_row("Stale/extra online tenants", str(len(report.extra_online_tenants)))
+    tbl.add_row("Value mismatches", str(report.mismatch_count))
+    tbl.add_row("Max float abs diff", f"{report.max_abs_diff:.3e}")
+    tbl.add_row(
+        "Online lookup latency (p50 / p95)",
+        f"{report.lookup_p50_ms:.3f} ms / {report.lookup_p95_ms:.3f} ms",
+    )
+    console.print(tbl)
+
+    if fail_on_mismatch and not report.passed:
+        console.print(
+            "[bold red]Offline/online feature skew detected (--fail-on-mismatch).[/bold red]"
+        )
+        raise typer.Exit(code=5)
 
 
 if __name__ == "__main__":

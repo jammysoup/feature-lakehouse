@@ -95,6 +95,10 @@ uv run lakehouse views audit --fail-on-drift
 uv run lakehouse features catalog
 uv run lakehouse features build --warmup-days 7 --horizon-days 14
 
+# Materialize latest features to SQLite WAL online store & prove < 1e-9 offline/online parity
+uv run lakehouse online sync
+uv run lakehouse online verify-parity --fail-on-mismatch
+
 # Run lint, strict mypy, and pytest suite
 make check
 ```
@@ -108,7 +112,7 @@ make check
 | **M1** | Foundation, `uv` packaging, CI, ADR-001, deterministic multi-entity telemetry + chaos/drift simulator, DuckDB CLI inspector | **Done** |
 | **M2** | Bronze/Silver Delta Lake Medallion layer, declarative contracts & Schema Drift Classifier, lossless Quarantine routing, SCD Type 2 subscription history, `sqlglot` AST-normalized SQL View Drift Guard | **Done** |
 | **M3** | Gold daily KPIs, declarative Feature Registry (`spec_hash`), leakage-free Point-in-Time (`ASOF`) Feature Store with Delta time-travel pinning, right-censored training dataset & future-mutation anti-leakage tests | **Done** |
-| **M4** | Online feature materialization & automated offline/online feature parity test suite (`< 1e-9`) | Planned |
+| **M4** | SQLite WAL Online Feature Store materialization, sub-millisecond single/batch lookups & automated offline/online parity verification gate (`< 1e-9`) | **Done** |
 | **M5** | Temporal-split LightGBM churn model, SHAP explainability, ARR-at-risk evaluation, MLflow champion/challenger registry | Planned |
 | **M6** | Statistical Drift Engine (PSI / KS / volume anomalies) + Prefect self-healing & conditional retraining flows | Planned |
 | **M7** | FastAPI CRM/CSM risk-enrichment API, shadow scoring loop, interactive `/dashboard` UI, Docker packaging | Planned |

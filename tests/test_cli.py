@@ -154,6 +154,21 @@ def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
     assert feat.exit_code == 0, feat.stdout
     assert "Gold Feature Store build complete" in feat.stdout
 
+    sync = runner.invoke(app, ["online", "sync", "--data-dir", str(tmp_path)])
+    assert sync.exit_code == 0, sync.stdout
+    assert "Online feature sync complete" in sync.stdout
+
+    parity = runner.invoke(
+        app,
+        ["online", "verify-parity", "--fail-on-mismatch", "--data-dir", str(tmp_path)],
+    )
+    assert parity.exit_code == 0, parity.stdout
+    assert "PASSED" in parity.stdout
+
+    get_one = runner.invoke(app, ["online", "get", "ten_00001", "--data-dir", str(tmp_path)])
+    assert get_one.exit_code == 0, get_one.stdout
+    assert "Online Feature Vector" in get_one.stdout
+
 
 def test_cli_ingest_strict_blocks_schema_evolution(tmp_path: Path) -> None:
     sim = runner.invoke(
