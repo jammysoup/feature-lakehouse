@@ -24,6 +24,14 @@ from feature_lakehouse.features import (
     verify_offline_online_parity,
 )
 from feature_lakehouse.inspector import inspect_telemetry_health, load_manifest
+from feature_lakehouse.ml import (
+    ChurnScorer,
+    ChurnTrainer,
+    FeatureSpecMismatchError,
+    ModelRegistry,
+    ModelStatus,
+    RiskTier,
+)
 from feature_lakehouse.simulator.generator import TelemetrySimulator
 from feature_lakehouse.simulator.profiles import PROFILES
 from feature_lakehouse.simulator.schemas import SimulationConfig
@@ -58,9 +66,16 @@ online_app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
+ml_app = typer.Typer(
+    name="ml",
+    help="Train embargoed temporal churn models, manage Champion/Challenger registry, and score.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
 app.add_typer(views_app, name="views")
 app.add_typer(features_app, name="features")
 app.add_typer(online_app, name="online")
+app.add_typer(ml_app, name="ml")
 console = Console()
 
 
@@ -681,6 +696,224 @@ def online_verify_parity(
             "[bold red]Offline/online feature skew detected (--fail-on-mismatch).[/bold red]"
         )
         raise typer.Exit(code=5)
+
+
+@ml_app.command("train")
+def ml_train(
+    test_fraction: Annotated[
+        float,
+        typer.Option("--test-fraction", min=0.1, max=0.5, help="Chronological holdout share."),
+    ] = 0.25,
+    embargo_days: Annotated[
+        int,
+        typer.Option("--embargo-days", min=0, max=30, help="Embargo gap between train & test."),
+    ] = 3,
+    min_pr_auc_delta: Annotated[
+        float,
+        typer.Option("--min-pr-auc-delta", min=0.0, help="Min PR-AUC gain over champion."),
+    ] = 0.0,
+    force_promote: Annotated[
+        bool,
+        typer.Option("--force-promote", help="Promote trained model to champion unconditionally."),
+    ] = False,
+    seed: Annotated[int, typer.Option("--seed", "-s", min=0, help="Deterministic seed.")] = 42,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing gold/."),
+    ] = None,
+) -> None:
+    """Train an embargoed temporal HistGradientBoosting churn model & evaluate promotion gate."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        card = ChurnTrainer(settings).train(
+            test_fraction=test_fraction,
+            embargo_days=embargo_days,
+            seed=seed,
+            min_pr_auc_delta=min_pr_auc_delta,
+            force_promote=force_promote,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Model training failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    status_badge = (
+        "[bold green]CHAMPION[/bold green]"
+        if card.status == ModelStatus.CHAMPION
+        else "[yellow]CHALLENGER[/yellow]"
+    )
+    console.print(
+        Panel.fit(
+            f"[bold cyan]{card.model_id}[/bold cyan]  |  status={status_badge}  |  "
+            f"reason={card.promotion_reason}",
+            border_style="green" if card.status == ModelStatus.CHAMPION else "yellow",
+        )
+    )
+
+    m = card.metrics
+    tbl = Table(title="Out-of-Time Holdout Evaluation", header_style="bold cyan")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    tbl.add_row(
+        "Train window (rows / pos)",
+        f"{card.train_start_date}..{card.train_end_date} "
+        f"({card.train_rows:,} / {card.train_positives:,})",
+    )
+    tbl.add_row(
+        "Test window (rows / pos)",
+        f"{card.test_start_date}..{card.test_end_date} "
+        f"({card.test_rows:,} / {card.test_positives:,})",
+    )
+    tbl.add_row("Applied embargo gap", f"{card.embargo_days} days")
+    tbl.add_row("PR-AUC", f"{m.pr_auc:.4f}")
+    tbl.add_row("ROC-AUC", f"{m.roc_auc:.4f}")
+    tbl.add_row("Brier Score", f"{m.brier_score:.4f}")
+    tbl.add_row("Precision @ Top 10%", f"{m.precision_at_10pct:.2%}")
+    tbl.add_row("Recall @ Top 10%", f"{m.recall_at_10pct:.2%}")
+    tbl.add_row(
+        "ARR at Risk Captured @ Top 10%",
+        f"${m.arr_at_risk_captured_top10pct_usd:,.0f} / ${m.arr_at_risk_total_usd:,.0f} "
+        f"({m.arr_capture_rate_top10pct:.1%})",
+    )
+    tbl.add_row("Feature spec hash", card.spec_hash)
+    console.print(tbl)
+
+    if card.top_global_features:
+        imp_tbl = Table(title="Top Global Churn Drivers", header_style="bold magenta")
+        imp_tbl.add_column("Feature", style="bold")
+        imp_tbl.add_column("Mean |Risk Delta|", justify="right")
+        for feat_name, score in card.top_global_features[:7]:
+            imp_tbl.add_row(feat_name, f"{score:.4f}")
+        console.print(imp_tbl)
+
+
+@ml_app.command("models")
+def ml_models(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing observability/."),
+    ] = None,
+) -> None:
+    """List registered models and Champion/Challenger lineage from Delta Lake."""
+    settings = _resolve_settings(data_dir=data_dir)
+    cards = ModelRegistry(settings).list_models()
+    if not cards:
+        console.print("[yellow]No models registered yet. Run `lakehouse ml train`.[/yellow]")
+        return
+
+    tbl = Table(title="Lakehouse Model Registry (Delta)", header_style="bold cyan")
+    tbl.add_column("Model ID", style="bold", no_wrap=True)
+    tbl.add_column("Status")
+    tbl.add_column("PR-AUC", justify="right")
+    tbl.add_column("ROC-AUC", justify="right")
+    tbl.add_column("ARR Cap@10%", justify="right")
+    tbl.add_column("Spec Hash")
+    for c in cards:
+        if c.status == ModelStatus.CHAMPION:
+            st_str = "[bold green]champion[/bold green]"
+        elif c.status == ModelStatus.CHALLENGER:
+            st_str = "[yellow]challenger[/yellow]"
+        else:
+            st_str = "[dim]archived[/dim]"
+        tbl.add_row(
+            c.model_id,
+            st_str,
+            f"{c.metrics.pr_auc:.4f}",
+            f"{c.metrics.roc_auc:.4f}",
+            f"{c.metrics.arr_capture_rate_top10pct:.1%}",
+            c.spec_hash,
+        )
+    console.print(tbl)
+
+
+@ml_app.command("score")
+def ml_score(
+    tenant_id: Annotated[str, typer.Argument(help="Tenant ID to score from online store.")],
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing online/ and models/."),
+    ] = None,
+) -> None:
+    """Score one active tenant using the Champion model and display Top-5 risk drivers."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        pred = ChurnScorer(settings).score_tenant(tenant_id)
+    except (FileNotFoundError, KeyError, FeatureSpecMismatchError) as exc:
+        console.print(f"[bold red]Scoring failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    tier_styles = {
+        RiskTier.CRITICAL: "[bold red]CRITICAL[/bold red]",
+        RiskTier.HIGH: "[red]HIGH[/red]",
+        RiskTier.MEDIUM: "[yellow]MEDIUM[/yellow]",
+        RiskTier.LOW: "[green]LOW[/green]",
+    }
+    console.print(
+        Panel.fit(
+            f"[bold cyan]{pred.tenant_id}[/bold cyan]  |  "
+            f"Churn Prob=[bold]{pred.churn_probability:.2%}[/bold] "
+            f"({tier_styles[pred.risk_tier]})  |  "
+            f"Expected ARR at Risk=[bold]${pred.expected_arr_at_risk_usd:,.0f}[/bold]\n"
+            f"model={pred.model_id}  |  lookup={pred.lookup_latency_ms:.3f} ms  |  "
+            f"score={pred.scoring_latency_ms:.3f} ms",
+            border_style="cyan",
+        )
+    )
+
+    tbl = Table(
+        title="Top Per-Tenant Risk Drivers (vs. Healthy Cohort)", header_style="bold yellow"
+    )
+    tbl.add_column("Feature", style="bold", no_wrap=True)
+    tbl.add_column("Tenant Value", justify="right")
+    tbl.add_column("Cohort Baseline", justify="right")
+    tbl.add_column("Risk Delta", justify="right")
+    for r in pred.top_reasons:
+        delta_style = "red" if r.risk_delta > 0 else ("green" if r.risk_delta < 0 else "dim")
+        tbl.add_row(
+            r.feature,
+            str(r.tenant_value),
+            str(r.cohort_baseline),
+            f"[{delta_style}]{r.risk_delta:+.4f}[/{delta_style}]",
+        )
+    console.print(tbl)
+
+
+@ml_app.command("top-risk")
+def ml_top_risk(
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=100)] = 10,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Root data directory containing online/ and models/."),
+    ] = None,
+) -> None:
+    """Rank active online tenants by expected ARR at risk using the Champion model."""
+    settings = _resolve_settings(data_dir=data_dir)
+    try:
+        preds = ChurnScorer(settings).rank_at_risk_tenants(limit=limit)
+    except Exception as exc:
+        console.print(f"[bold red]Ranking failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    tbl = Table(
+        title=f"Top {len(preds)} Active Tenants by Expected ARR at Risk",
+        header_style="bold red",
+    )
+    tbl.add_column("Tenant", style="bold")
+    tbl.add_column("Risk Tier")
+    tbl.add_column("Churn Prob", justify="right")
+    tbl.add_column("MRR", justify="right")
+    tbl.add_column("Exp. ARR at Risk", justify="right")
+    tbl.add_column("Primary Driver")
+    for p in preds:
+        driver = p.top_reasons[0].feature if p.top_reasons else "-"
+        tbl.add_row(
+            p.tenant_id,
+            p.risk_tier.value.upper(),
+            f"{p.churn_probability:.1%}",
+            f"${p.mrr_usd:,.0f}",
+            f"${p.expected_arr_at_risk_usd:,.0f}",
+            driver,
+        )
+    console.print(tbl)
 
 
 if __name__ == "__main__":

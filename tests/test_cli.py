@@ -70,15 +70,15 @@ def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
         [
             "simulate",
             "--days",
-            "12",
+            "35",
             "--tenants",
-            "20",
+            "60",
             "--profile",
             "chaos",
             "--seed",
-            "17",
+            "9",
             "--scale-events",
-            "0.3",
+            "0.25",
             "--output-dir",
             str(tmp_path),
         ],
@@ -144,9 +144,9 @@ def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
             "features",
             "build",
             "--warmup-days",
-            "4",
+            "7",
             "--horizon-days",
-            "4",
+            "7",
             "--data-dir",
             str(tmp_path),
         ],
@@ -168,6 +168,22 @@ def test_cli_full_m2_pipeline_and_drift_gate(tmp_path: Path) -> None:
     get_one = runner.invoke(app, ["online", "get", "ten_00001", "--data-dir", str(tmp_path)])
     assert get_one.exit_code == 0, get_one.stdout
     assert "Online Feature Vector" in get_one.stdout
+
+    train = runner.invoke(app, ["ml", "train", "--data-dir", str(tmp_path)])
+    assert train.exit_code == 0, train.stdout
+    assert "CHAMPION" in train.stdout
+
+    models = runner.invoke(app, ["ml", "models", "--data-dir", str(tmp_path)])
+    assert models.exit_code == 0, models.stdout
+    assert "Lakehouse Model Registry" in models.stdout
+
+    score = runner.invoke(app, ["ml", "score", "ten_00001", "--data-dir", str(tmp_path)])
+    assert score.exit_code == 0, score.stdout
+    assert "Top Per-Tenant Risk Drivers" in score.stdout
+
+    top_risk = runner.invoke(app, ["ml", "top-risk", "--limit", "5", "--data-dir", str(tmp_path)])
+    assert top_risk.exit_code == 0, top_risk.stdout
+    assert "Expected ARR at Risk" in top_risk.stdout
 
 
 def test_cli_ingest_strict_blocks_schema_evolution(tmp_path: Path) -> None:

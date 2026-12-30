@@ -99,6 +99,11 @@ uv run lakehouse features build --warmup-days 7 --horizon-days 14
 uv run lakehouse online sync
 uv run lakehouse online verify-parity --fail-on-mismatch
 
+# Train embargoed temporal churn model, register Champion, and rank ARR at risk
+uv run lakehouse ml train
+uv run lakehouse ml models
+uv run lakehouse ml top-risk --limit 10
+
 # Run lint, strict mypy, and pytest suite
 make check
 ```
@@ -113,7 +118,7 @@ make check
 | **M2** | Bronze/Silver Delta Lake Medallion layer, declarative contracts & Schema Drift Classifier, lossless Quarantine routing, SCD Type 2 subscription history, `sqlglot` AST-normalized SQL View Drift Guard | **Done** |
 | **M3** | Gold daily KPIs, declarative Feature Registry (`spec_hash`), leakage-free Point-in-Time (`ASOF`) Feature Store with Delta time-travel pinning, right-censored training dataset & future-mutation anti-leakage tests | **Done** |
 | **M4** | SQLite WAL Online Feature Store materialization, sub-millisecond single/batch lookups & automated offline/online parity verification gate (`< 1e-9`) | **Done** |
-| **M5** | Temporal-split LightGBM churn model, SHAP explainability, ARR-at-risk evaluation, MLflow champion/challenger registry | Planned |
+| **M5** | Embargoed temporal HistGradientBoosting churn model, ARR-at-risk evaluation, per-tenant reason codes, Lakehouse-native Champion/Challenger Delta Registry & inference spec-hash guard | **Done** |
 | **M6** | Statistical Drift Engine (PSI / KS / volume anomalies) + Prefect self-healing & conditional retraining flows | Planned |
 | **M7** | FastAPI CRM/CSM risk-enrichment API, shadow scoring loop, interactive `/dashboard` UI, Docker packaging | Planned |
 

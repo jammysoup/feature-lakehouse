@@ -1,4 +1,4 @@
-.PHONY: install lint format typecheck test check simulate simulate-chaos simulate-drift inspect ingest transform views-deploy views-audit features-catalog features-build online-sync online-parity pipeline clean
+.PHONY: install lint format typecheck test check simulate simulate-chaos simulate-drift inspect ingest transform views-deploy views-audit features-catalog features-build online-sync online-parity ml-train ml-models ml-top-risk pipeline clean
 
 PYTHON ?= /Library/Frameworks/Python.framework/Versions/3.11/bin/python3
 
@@ -55,7 +55,16 @@ online-sync:
 online-parity:
 	uv run lakehouse online verify-parity --fail-on-mismatch
 
-pipeline: simulate-chaos ingest transform views-deploy views-audit features-build online-sync online-parity
+ml-train:
+	uv run lakehouse ml train
+
+ml-models:
+	uv run lakehouse ml models
+
+ml-top-risk:
+	uv run lakehouse ml top-risk --limit 10
+
+pipeline: simulate-chaos ingest transform views-deploy views-audit features-build online-sync online-parity ml-train ml-top-risk
 
 clean:
 	rm -rf data/ .pytest_cache/ .mypy_cache/ .ruff_cache/ .coverage htmlcov/

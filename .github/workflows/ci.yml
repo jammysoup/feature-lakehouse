@@ -45,13 +45,16 @@ jobs:
       - name: End-to-end CLI smoke test
         run: |
           uv run lakehouse info
-          uv run lakehouse simulate --days 14 --tenants 30 --profile chaos --seed 7 --output-dir /tmp/ci-lakehouse
+          uv run lakehouse simulate --days 35 --tenants 60 --profile chaos --seed 7 --scale-events 0.3 --output-dir /tmp/ci-lakehouse
           uv run lakehouse inspect --data-dir /tmp/ci-lakehouse
           uv run lakehouse ingest --data-dir /tmp/ci-lakehouse
           uv run lakehouse transform --data-dir /tmp/ci-lakehouse
           uv run lakehouse views deploy --data-dir /tmp/ci-lakehouse
           uv run lakehouse views audit --data-dir /tmp/ci-lakehouse --fail-on-drift
           uv run lakehouse features catalog
-          uv run lakehouse features build --warmup-days 5 --horizon-days 5 --data-dir /tmp/ci-lakehouse
+          uv run lakehouse features build --warmup-days 7 --horizon-days 7 --data-dir /tmp/ci-lakehouse
           uv run lakehouse online sync --data-dir /tmp/ci-lakehouse
           uv run lakehouse online verify-parity --fail-on-mismatch --data-dir /tmp/ci-lakehouse
+          uv run lakehouse ml train --data-dir /tmp/ci-lakehouse
+          uv run lakehouse ml models --data-dir /tmp/ci-lakehouse
+          uv run lakehouse ml top-risk --limit 5 --data-dir /tmp/ci-lakehouse
